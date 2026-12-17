@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>HideMe</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.hideme.livetranscript</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>HideMe</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>HideMe captures system audio playing on your Mac to generate a live on-device transcript.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>HideMe optionally captures microphone audio so both sides of a meeting are transcribed on-device.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>HideMe uses on-device speech recognition to transcribe system and meeting audio privately.</string>
+</dict>
+</plist>

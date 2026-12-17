@@ -31,7 +31,16 @@ enum AnswerLengthStyle: String, Codable, CaseIterable, Identifiable, Sendable {
 enum HUDLayoutMode: String, CaseIterable, Identifiable, Sendable {
     case split = "Split"
     case transcript = "Transcript"
-    case copilot = "Copilot"
+    case copilot = "Answers"
+
+    var id: String { rawValue }
+}
+
+enum SessionUseCase: String, Codable, CaseIterable, Identifiable, Sendable {
+    case pmInterview = "PM Interview"
+    case coding = "Coding"
+    case systemDesign = "System Design"
+    case meeting = "Meeting"
 
     var id: String { rawValue }
 }

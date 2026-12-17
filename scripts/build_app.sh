@@ -25,6 +25,7 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
 fi
 
 echo "Signing HideMe.app (identity: $SIGN_IDENTITY)..."
+xattr -cr "$APP_DIR"
 codesign --force --deep --sign "$SIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/HideMe.entitlements" "$APP_DIR"
 
 echo "Done: $APP_DIR"

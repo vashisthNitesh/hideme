@@ -115,6 +115,9 @@ struct HideMeTests {
         #expect(!QuestionDetector.isInterviewQuestion("Can you hear me?"))
         #expect(!QuestionDetector.isInterviewQuestion("Okay sounds good"))
         #expect(!QuestionDetector.isInterviewQuestion("Yeah"))
+        #expect(QuestionDetector.isCodingQuestion("Write a Python function to reverse a linked list"))
+        #expect(QuestionDetector.isCodingQuestion("Can you write a SQL query to find duplicate emails?"))
+        #expect(!QuestionDetector.isCodingQuestion("Tell me about a time you resolved a conflict with engineering."))
     }
 
     @Test("WebSearchService returns live citations for technical queries")
@@ -195,6 +198,38 @@ struct HideMeTests {
         try await Task.sleep(for: .milliseconds(200))
         let answer = await box.get()
         #expect(!answer.isEmpty)
+    }
+
+    @Test("TranscriptStore loads Hindi (hi_IN) in supported languages")
+    @MainActor
+    func hindiLocaleAvailable() async {
+        let store = TranscriptStore()
+        await store.loadLocales()
+        #expect(store.availableLocaleIDs.contains("hi_IN"))
+    }
+
+    @Test("SingleSourceTranscriber starts cleanly with Hindi (hi_IN)")
+    func hindiTranscriberStarts() async throws {
+        let transcriber = SingleSourceTranscriber(
+            source: .system,
+            locale: Locale(identifier: "hi_IN"),
+            onResult: { _, _, _ in },
+            onError: { _, error in
+                Issue.record("Hindi transcriber error: \(error)")
+            }
+        )
+        try await transcriber.start()
+        await transcriber.stop()
+    }
+
+    @Test("LiveTranslator converts Hindi speech text into English")
+    func liveTranslatorHindiToEnglish() async {
+        let english = await LiveTranslator.shared.translateToEnglish(
+            "आप प्रोजेक्ट कैसे मैनेज करते हैं?",
+            sourceLocaleID: "hi_IN"
+        )
+        let lower = english.lowercased()
+        #expect(lower.contains("project") || lower.contains("manage"))
     }
 
     @Test("TranscriptStore handles repeated Answer clicks cleanly")

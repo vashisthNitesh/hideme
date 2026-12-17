@@ -46,7 +46,24 @@ enum QuestionDetector {
             return true
         }
 
-        return false
+        return isCodingQuestion(trimmed)
+    }
+
+    static func isCodingQuestion(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let codingKeywords = [
+            "write a ", "write code", "write the code", "write an ",
+            "show me the code", "give me the code", "code for", "coding ",
+            "implement ", "algorithm", "leetcode", "pseudocode",
+            "sql query", "write a query", "select ", "join ",
+            "python", "javascript", "typescript", "swift", "golang", "java ", "c++", "react",
+            "function ", "method ", "class ", "api endpoint", "regex",
+            "debug ", "fix this code", "refactor ", "time complexity", "space complexity",
+            "linked list", "binary tree", "binary search", "hash map", "hashmap",
+            "dynamic programming", "two pointers", "sliding window", "dfs", "bfs",
+            "invert a tree", "reverse a ", "palindrome", "fibonacci", "sort "
+        ]
+        return codingKeywords.contains(where: { lower.contains($0) })
     }
 
     static func extractLatestQuestionContext(

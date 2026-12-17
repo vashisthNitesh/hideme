@@ -10,6 +10,7 @@ final class AudioPipelineRouter: @unchecked Sendable {
     private var sysTranscriber: SingleSourceTranscriber?
     private var micTranscriber: SingleSourceTranscriber?
     private var lastLevelReportTime: CFAbsoluteTime = 0
+    private var lastReportedLevel: Float = 0
     var onLevelsUpdated: (@Sendable (AudioSourceKind, Float) -> Void)?
 
     func setTranscriber(_ transcriber: SingleSourceTranscriber?, for source: AudioSourceKind) {
@@ -25,9 +26,11 @@ final class AudioPipelineRouter: @unchecked Sendable {
         lock.lock()
         let transcriber = (source == .system) ? sysTranscriber : micTranscriber
         let now = CFAbsoluteTimeGetCurrent()
-        let shouldReportLevel = (now - lastLevelReportTime) >= 0.05
+        let isSilent = level < 0.01 && lastReportedLevel < 0.01
+        let shouldReportLevel = !isSilent && (now - lastLevelReportTime) >= 0.12
         if shouldReportLevel {
             lastLevelReportTime = now
+            lastReportedLevel = level
         }
         let callback = onLevelsUpdated
         lock.unlock()
@@ -66,7 +69,14 @@ final class TranscriptStore: AudioCaptureDelegate {
         }
     }
 
-    var selectedLocaleID: String = "en_US"
+    var selectedLocaleID: String = UserDefaults.standard.string(forKey: "com.hideme.selectedLocaleID") ?? "en_US" {
+        didSet {
+            UserDefaults.standard.set(selectedLocaleID, forKey: "com.hideme.selectedLocaleID")
+            if isCapturing && selectedLocaleID != oldValue {
+                Task { await restartCapture() }
+            }
+        }
+    }
     var availableLocaleIDs: [String] = ["en_US"]
 
     var segments: [TranscriptSegment] = []
@@ -94,6 +104,9 @@ final class TranscriptStore: AudioCaptureDelegate {
 
     // MARK: - Interview Copilot State
     var layoutMode: HUDLayoutMode = .split
+    var useCase: SessionUseCase = .pmInterview {
+        didSet { applyUseCase(useCase) }
+    }
     var profile: InterviewProfile = InterviewProfile.load() {
         didSet { profile.save() }
     }
@@ -125,6 +138,8 @@ final class TranscriptStore: AudioCaptureDelegate {
     @ObservationIgnored private var activeAnswerID: UUID?
     @ObservationIgnored private var lastAutoAnsweredText: String = ""
     @ObservationIgnored private var lastAutoAnswerTime: Date = .distantPast
+    @ObservationIgnored private var lastVolatileTranslationTime: Date = .distantPast
+    @ObservationIgnored private var volatileTranslationTask: Task<Void, Never>?
 
     @ObservationIgnored private var levelDecayTimer: Timer?
 
@@ -148,9 +163,11 @@ final class TranscriptStore: AudioCaptureDelegate {
     }
 
     func loadLocales() async {
-        let installed = await SpeechTranscriber.installedLocales
-        let supported = await SpeechTranscriber.supportedLocales
-        let combined = (installed + supported).map(\.identifier)
+        let speechInstalled = await SpeechTranscriber.installedLocales
+        let speechSupported = await SpeechTranscriber.supportedLocales
+        let dictationInstalled = await DictationTranscriber.installedLocales
+        let dictationSupported = await DictationTranscriber.supportedLocales
+        let combined = (speechInstalled + speechSupported + dictationInstalled + dictationSupported).map(\.identifier)
         var unique: [String] = []
         var seen = Set<String>()
         for id in combined where !seen.contains(id) {
@@ -160,7 +177,7 @@ final class TranscriptStore: AudioCaptureDelegate {
         if !unique.isEmpty {
             availableLocaleIDs = unique.sorted()
             if !seen.contains(selectedLocaleID) {
-                selectedLocaleID = installed.first?.identifier ?? unique.first ?? "en_US"
+                selectedLocaleID = speechInstalled.first?.identifier ?? unique.first ?? "en_US"
             }
         }
     }
@@ -327,7 +344,7 @@ final class TranscriptStore: AudioCaptureDelegate {
         activeAnswerTask?.cancel()
         errorMessage = nil
 
-        let style = styleOverride ?? profile.answerStyle
+        let style = styleOverride ?? (QuestionDetector.isCodingQuestion(question) ? .codeFirst : profile.answerStyle)
         let answerID = UUID()
         activeAnswerID = answerID
         let entry = CopilotAnswer(
@@ -398,7 +415,32 @@ final class TranscriptStore: AudioCaptureDelegate {
         profile.resumeHighlights = InterviewProfile.defaultResumeHighlights
         profile.customMasterPrompt = InterviewProfile.defaultMasterPrompt
         profile.answerStyle = .spoken
-        statusMessage = "Loaded FeroAI PM Master Prompt & background"
+        profile.focusMode = .auto
+        useCase = .pmInterview
+    }
+
+    private func applyUseCase(_ selected: SessionUseCase) {
+        switch selected {
+        case .pmInterview:
+            profile.focusMode = .auto
+            profile.answerStyle = .spoken
+            profile.autoAnswerQuestions = true
+            if layoutMode == .transcript { layoutMode = .split }
+        case .coding:
+            profile.focusMode = .technical
+            profile.answerStyle = .codeFirst
+            profile.autoAnswerQuestions = true
+            if layoutMode == .transcript { layoutMode = .split }
+        case .systemDesign:
+            profile.focusMode = .systemDesign
+            profile.answerStyle = .detailed
+            profile.autoAnswerQuestions = true
+            if layoutMode == .transcript { layoutMode = .split }
+        case .meeting:
+            profile.focusMode = .general
+            profile.answerStyle = .concise
+            profile.autoAnswerQuestions = false
+        }
     }
 
     func copyAnswer(_ answer: CopilotAnswer) {
@@ -478,26 +520,81 @@ final class TranscriptStore: AudioCaptureDelegate {
     // MARK: - Internal Helpers
 
     private func handleTranscriptionResult(source: AudioSourceKind, text: String, isFinal: Bool) {
+        let activeLocale = selectedLocaleID
+        let shouldTranslate = LiveTranslator.needsTranslation(localeID: activeLocale)
+
         if isFinal {
-            if !text.isEmpty {
+            switch source {
+            case .system: volatileSystemText = ""
+            case .mic: volatileMicText = ""
+            }
+            volatileTranslationTask?.cancel()
+
+            guard !text.isEmpty else { return }
+
+            if !shouldTranslate {
+                appendFinalSegment(source: source, text: text)
+            } else {
                 let seg = TranscriptSegment(source: source, text: text)
                 segments.append(seg)
                 if segments.count > 5000 {
                     segments.removeFirst(segments.count - 5000)
                 }
-                if source == .system && profile.autoAnswerQuestions {
-                    maybeAutoAnswer(newText: text)
+                let segID = seg.id
+                Task { @MainActor [weak self] in
+                    let english = await LiveTranslator.shared.translateToEnglish(text, sourceLocaleID: activeLocale)
+                    guard let self else { return }
+                    if let idx = self.segments.firstIndex(where: { $0.id == segID }) {
+                        self.segments[idx] = TranscriptSegment(
+                            id: segID,
+                            source: source,
+                            timestamp: self.segments[idx].timestamp,
+                            text: english
+                        )
+                    }
+                    if source == .system && self.profile.autoAnswerQuestions {
+                        self.maybeAutoAnswer(newText: english)
+                    }
                 }
             }
-            switch source {
-            case .system: volatileSystemText = ""
-            case .mic: volatileMicText = ""
-            }
         } else {
-            switch source {
-            case .system: volatileSystemText = text
-            case .mic: volatileMicText = text
+            if !shouldTranslate || text.isEmpty {
+                switch source {
+                case .system: volatileSystemText = text
+                case .mic: volatileMicText = text
+                }
+                return
             }
+
+            let now = Date()
+            guard now.timeIntervalSince(lastVolatileTranslationTime) >= 0.45 else { return }
+            lastVolatileTranslationTime = now
+            volatileTranslationTask?.cancel()
+            volatileTranslationTask = Task { @MainActor [weak self] in
+                let english = await LiveTranslator.shared.translateToEnglish(text, sourceLocaleID: activeLocale)
+                guard let self, !Task.isCancelled else { return }
+                switch source {
+                case .system:
+                    if !self.volatileSystemText.isEmpty || !english.isEmpty {
+                        self.volatileSystemText = english
+                    }
+                case .mic:
+                    if !self.volatileMicText.isEmpty || !english.isEmpty {
+                        self.volatileMicText = english
+                    }
+                }
+            }
+        }
+    }
+
+    private func appendFinalSegment(source: AudioSourceKind, text: String) {
+        let seg = TranscriptSegment(source: source, text: text)
+        segments.append(seg)
+        if segments.count > 5000 {
+            segments.removeFirst(segments.count - 5000)
+        }
+        if source == .system && profile.autoAnswerQuestions {
+            maybeAutoAnswer(newText: text)
         }
     }
 
@@ -592,11 +689,17 @@ final class TranscriptStore: AudioCaptureDelegate {
 
     private func startLevelDecayTimer() {
         levelDecayTimer?.invalidate()
-        levelDecayTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+        levelDecayTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.systemLevel *= 0.72
-                self.micLevel *= 0.72
+                if self.systemLevel > 0.01 {
+                    let next = self.systemLevel * 0.65
+                    self.systemLevel = next < 0.01 ? 0 : next
+                }
+                if self.micLevel > 0.01 {
+                    let next = self.micLevel * 0.65
+                    self.micLevel = next < 0.01 ? 0 : next
+                }
             }
         }
     }

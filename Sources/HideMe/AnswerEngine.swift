@@ -93,6 +93,23 @@ actor AnswerEngine {
     private func buildInstructions(profile: InterviewProfile, style: AnswerLengthStyle, compact: Bool = false) -> String {
         var lines: [String] = []
 
+        if style == .codeFirst {
+            lines.append("""
+            You are a senior software engineering & technical interview assistant.
+            Focus primarily on clean, working, well-structured code.
+            - Start with a brief 1-sentence summary of the approach in English.
+            - Provide the complete solution inside a fenced markdown code block (for example: ```python ... ``` or ```sql ... ```).
+            - Keep code clean, idiomatic, and readable with concise comments only on key lines.
+            - After the code block, add 2-3 brief lines in English covering Time/Space complexity and edge cases.
+            - Do NOT answer with prose-only paragraphs when code is requested.
+            - Always write all explanations in English even if the prompt is in another language.
+            """)
+            if !profile.role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("Candidate Target Role: \(profile.role)")
+            }
+            return lines.joined(separator: "\n\n")
+        }
+
         let customPrompt = profile.customMasterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !customPrompt.isEmpty {
             lines.append(compact ? String(customPrompt.prefix(1500)) : customPrompt)
@@ -106,7 +123,7 @@ actor AnswerEngine {
         case .detailed:
             lines.append("Output Style: Thorough senior-level explanation covering reasoning, trade-offs, edge cases, and execution. Keep tone natural and never invent metrics.")
         case .codeFirst:
-            lines.append("Output Style: Lead with clean idiomatic code + time/space complexity + key edge cases, explained naturally.")
+            break
         }
 
         switch profile.focusMode {
@@ -132,6 +149,8 @@ actor AnswerEngine {
             let cap = compact ? 750 : 1600
             lines.append("Candidate Background (use accurately, never fabricate metrics):\n\(profile.resumeHighlights.prefix(cap))")
         }
+
+        lines.append("Language Rule: ALWAYS write your entire response in natural English, even if the transcript or question is in another language.")
 
         return lines.joined(separator: "\n\n")
     }
@@ -232,10 +251,15 @@ actor AnswerEngine {
             throw CancellationError()
         } catch {
             // Retry with minimal prompt if local context window exceeded or tool call failed
-            let fallbackInstructions = """
-            You are a Product Management interview coach for a PM at FeroAI (AI products, BRDs/PRDs/POCs, client demos, UAT, logistics/TMS/supply chain, open-source LLMs).
-            Answer naturally in first-person conversational English (paragraphs, contractions, no robotic bullets/STAR labels, never invent metrics).
-            """
+            let fallbackInstructions: String
+            if request.lengthStyle == .codeFirst {
+                fallbackInstructions = "Give a 1-line approach in English, then the full working code inside a fenced markdown block (```), then Time/Space complexity in English."
+            } else {
+                fallbackInstructions = """
+                You are a Product Management interview coach for a PM at FeroAI (AI products, BRDs/PRDs/POCs, client demos, UAT, logistics/TMS/supply chain, open-source LLMs).
+                Always respond in natural first-person conversational English (paragraphs, contractions, no robotic bullets/STAR labels, never invent metrics), even if the question is in another language.
+                """
+            }
             let fallbackSession = LanguageModelSession(
                 model: model,
                 tools: [],

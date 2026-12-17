@@ -51,24 +51,54 @@ final class SingleSourceTranscriber: @unchecked Sendable {
     }
 
     func start() async throws {
-        guard SpeechTranscriber.isAvailable else {
-            throw TranscriberError.speechTranscriberUnavailable
+        let speechLocales = await SpeechTranscriber.supportedLocales
+        let speechLocale = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
+        let speechExactMatch = speechLocale.flatMap { candidate in
+            speechLocales.contains(where: { $0.identifier == candidate.identifier }) ? candidate : nil
         }
 
-        let resolvedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: locale) ?? locale
-        let transcriber = SpeechTranscriber(
-            locale: resolvedLocale,
-            transcriptionOptions: [],
-            reportingOptions: [.volatileResults, .fastResults],
-            attributeOptions: [.audioTimeRange]
-        )
+        var selectedModule: (any SpeechModule)?
+        var selectedStatus: AssetInventory.Status = .unsupported
 
-        let assetStatus = await AssetInventory.status(forModules: [transcriber])
-        switch assetStatus {
+        if let speechExactMatch, SpeechTranscriber.isAvailable {
+            let candidate = SpeechTranscriber(
+                locale: speechExactMatch,
+                transcriptionOptions: [],
+                reportingOptions: [.volatileResults, .fastResults],
+                attributeOptions: [.audioTimeRange]
+            )
+            let status = await AssetInventory.status(forModules: [candidate])
+            if status != .unsupported {
+                selectedModule = candidate
+                selectedStatus = status
+            }
+        }
+
+        if selectedModule == nil, let dictationLocale = await DictationTranscriber.supportedLocale(equivalentTo: locale) {
+            let candidate = DictationTranscriber(
+                locale: dictationLocale,
+                contentHints: [],
+                transcriptionOptions: [.punctuation],
+                reportingOptions: [.volatileResults, .frequentFinalization],
+                attributeOptions: [.audioTimeRange]
+            )
+            let status = await AssetInventory.status(forModules: [candidate])
+            if status != .unsupported {
+                selectedModule = candidate
+                selectedStatus = status
+            }
+        }
+
+        guard let activeModule = selectedModule else {
+            throw TranscriberError.unsupportedLocale(locale.identifier)
+        }
+
+        switch selectedStatus {
         case .unsupported:
-            throw TranscriberError.unsupportedLocale(resolvedLocale.identifier)
+            throw TranscriberError.unsupportedLocale(locale.identifier)
         case .supported, .downloading:
-            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            _ = try? await AssetInventory.reserve(locale: locale)
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [activeModule]) {
                 try await request.downloadAndInstall()
             }
         case .installed:
@@ -77,11 +107,12 @@ final class SingleSourceTranscriber: @unchecked Sendable {
             break
         }
 
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [activeModule]) else {
             throw TranscriberError.missingAudioFormat
         }
 
-        let speechAnalyzer = SpeechAnalyzer(modules: [transcriber])
+        let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .whileInUse)
+        let speechAnalyzer = SpeechAnalyzer(modules: [activeModule], options: options)
         try await speechAnalyzer.prepareToAnalyze(in: format)
 
         let (stream, cont) = AsyncStream.makeStream(
@@ -97,10 +128,18 @@ final class SingleSourceTranscriber: @unchecked Sendable {
 
         resultTask = Task {
             do {
-                for try await result in transcriber.results {
-                    if Task.isCancelled { break }
-                    let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                    resultCb(src, text, result.isFinal)
+                if let st = activeModule as? SpeechTranscriber {
+                    for try await result in st.results {
+                        if Task.isCancelled { break }
+                        let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                        resultCb(src, text, result.isFinal)
+                    }
+                } else if let dt = activeModule as? DictationTranscriber {
+                    for try await result in dt.results {
+                        if Task.isCancelled { break }
+                        let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                        resultCb(src, text, result.isFinal)
+                    }
                 }
             } catch is CancellationError {
                 // Normal shutdown
